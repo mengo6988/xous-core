@@ -4899,7 +4899,9 @@ dependencies = [
 name = "passkey"
 version = "0.1.0"
 dependencies = [
+ "arbitrary-int",
  "arrayref",
+ "bio-lib",
  "byteorder",
  "cbor-vault2",
  "ctap-crypto-vault2",

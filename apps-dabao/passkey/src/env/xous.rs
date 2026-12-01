@@ -17,6 +17,15 @@ use crate::ctap::hid::{CtapHid, CtapHidCommand, KeepaliveStatus, ProcessedPacket
 use crate::env::Env;
 use crate::store::Store;
 
+/// BIO pin of the captouch pad (BIO pin 1 is port B pin 1). Ticket 02 has not picked the pad
+/// yet; 1 is the default of dabao-console's `touch` command (`DEFAULT_TOUCH_PIN`).
+#[cfg(not(feature = "debug-auto-approve"))]
+const TOUCH_PIN: u8 = 1;
+/// Pad sampling interval while waiting for a touch. Sleeping between reads leaves the CPU to
+/// usb-bao1x instead of spinning like `Captouch::wait_touch` does.
+#[cfg(not(feature = "debug-auto-approve"))]
+const TOUCH_POLL: Duration = Duration::from_millis(10);
+
 pub struct XousHidConnection {
     pub endpoint: usb_bao1x::UsbHid,
 }
@@ -109,6 +118,10 @@ pub struct XousEnv {
     store: Store,
     app_keys: KeystoreAppKeys,
     main_connection: XousHidConnection,
+    /// Held for the life of the process: it owns a BIO core and FIFO3, which only one holder
+    /// can have, so claiming it at boot keeps a later app from taking the pad.
+    #[cfg(not(feature = "debug-auto-approve"))]
+    touch: Option<bio_lib::captouch::Captouch>,
 }
 
 impl XousEnv {
@@ -119,21 +132,62 @@ impl XousEnv {
             store: Store::default(),
             app_keys: KeystoreAppKeys::new(&xns),
             main_connection: XousHidConnection { endpoint: usb_bao1x::UsbHid::new() },
+            #[cfg(not(feature = "debug-auto-approve"))]
+            touch: bio_lib::captouch::Captouch::new(arbitrary_int::u5::new(TOUCH_PIN), None)
+                .map_err(|e| log::error!("captouch on BIO pin {} unavailable: {:?}", TOUCH_PIN, e))
+                .ok(),
         }
     }
 
-    /// Blocks until the user confirms presence or `timeout` expires.
-    ///
-    /// Ticket 06 replaces the body: poll the captouch pad, and between polls call
-    /// `self.send_keepalive_up_needed(crate::KEEPALIVE_DELAY, cid)?` so the host does not time out.
-    /// Auto-approve stays behind a `debug-auto-approve` feature.
+    #[cfg(feature = "debug-auto-approve")]
     fn wait_for_user_presence(&mut self, _timeout: Duration, _cid: [u8; 4]) -> UserPresenceResult {
-        log::info!("user presence: auto-approved");
+        log::warn!("user presence: auto-approved (debug-auto-approve)");
         Ok(())
     }
 
-    /// Sends one KEEPALIVE(UPNEEDED) and returns `Canceled` if the host sent CTAPHID_CANCEL.
-    #[allow(dead_code)] // used by ticket 06's presence wait
+    /// Blocks until the pad is touched or `timeout` expires, sending KEEPALIVE(UPNEEDED) every
+    /// `KEEPALIVE_DELAY` so the host keeps waiting.
+    #[cfg(not(feature = "debug-auto-approve"))]
+    fn wait_for_user_presence(&mut self, timeout: Duration, cid: [u8; 4]) -> UserPresenceResult {
+        use std::time::Instant;
+        let Some(pad) = self.touch.as_mut() else {
+            log::error!("user presence: no captouch pad, declining");
+            return Err(UserPresenceError::Declined);
+        };
+        // Calibrate right before waiting, as dabao-console's `touch wait-touch` does. A finger
+        // already on the pad raises the baseline, so the user has to lift and touch again.
+        match pad.calibrate(None) {
+            Ok(baseline) if baseline != 0 => log::debug!("captouch baseline {}", baseline),
+            // is_touched() asserts on a zero baseline, so treat it as a failed calibration
+            other => {
+                log::error!("captouch calibration failed: {:?}", other);
+                return Err(UserPresenceError::Declined);
+            }
+        }
+        log::info!("user presence: touch the pad (BIO pin {})", TOUCH_PIN);
+        let start = Instant::now();
+        let mut last_keepalive = start;
+        loop {
+            if self.touch.as_ref().is_some_and(|pad| pad.is_touched()) {
+                log::info!("user presence: touched");
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now.duration_since(start) >= timeout {
+                log::info!("user presence: timed out after {:?}", timeout);
+                return Err(UserPresenceError::Timeout);
+            }
+            if now.duration_since(last_keepalive) >= crate::KEEPALIVE_DELAY {
+                self.send_keepalive_up_needed(crate::KEEPALIVE_DELAY, cid)?;
+                last_keepalive = now;
+            }
+            std::thread::sleep(TOUCH_POLL);
+        }
+    }
+
+    /// Sends one KEEPALIVE(UPNEEDED). It would return `Canceled` on a CTAPHID_CANCEL, but
+    /// `send_and_maybe_recv` only sends (as in vault2), so today it only fails on a USB send error.
+    #[cfg_attr(feature = "debug-auto-approve", allow(dead_code))]
     fn send_keepalive_up_needed(&mut self, timeout: Duration, cid: [u8; 4]) -> Result<(), UserPresenceError> {
         let keepalive_msg = CtapHid::keepalive(cid, KeepaliveStatus::UpNeeded);
         for mut pkt in keepalive_msg {
