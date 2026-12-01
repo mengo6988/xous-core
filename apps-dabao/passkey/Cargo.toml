@@ -26,6 +26,9 @@ usb-bao1x = { path = "../../services/usb-bao1x", optional = true }
 xous-usb-hid = { git = "https://github.com/betrusted-io/xous-usb-hid.git", branch = "main", optional = true }
 keystore = { path = "../../services/keystore", optional = true }
 utralib = { version = "0.1.27", optional = true, default-features = false }
+# captouch user presence, the same driver dabao-console's `touch` command uses
+bio-lib = { path = "../../libs/bio-lib", features = ["captouch"], optional = true }
+arbitrary-int = { version = "1.2", optional = true }
 
 [dev-dependencies]
 rand = "0.8.5"
@@ -56,7 +59,14 @@ board-dabao = [
     "usb-bao1x/board-dabao",
     "keystore/board-dabao",
     "ctap-crypto/board-dabao",
+    "dep:bio-lib",
+    "dep:arbitrary-int",
 ]
+# Board: approve every user-presence check without a touch. Never in a release image.
+debug-auto-approve = []
+# Board: log the master-key buffer's addresses and bytes at boot and answer the hostile
+# plugin's OP_GET_KEY_ADDRESS (ticket 07). Demo builds only.
+demo-log = ["xous/v2p"]
 # Host tests: the CTAP core with an in-memory app-key store. `cargo test -p passkey --features hosted`
 hosted = []
 
