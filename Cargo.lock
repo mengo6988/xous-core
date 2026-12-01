@@ -638,6 +638,7 @@ dependencies = [
  "hex 0.4.3",
  "hex-literal 1.0.0",
  "linked_list_allocator",
+ "passkey-demo-api",
  "riscv",
  "sha2 0.10.8",
  "sha2-bao1x",
