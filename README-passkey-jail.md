@@ -37,10 +37,27 @@ cargo clean --release --target riscv32imac-unknown-xous-elf -p utralib
 ## Passkey demo image
 
 ```sh
-cargo xtask dabao passkey hostile-plugin
+cargo xtask dabao passkey                                                         # passkey only, real touch
+cargo xtask dabao passkey hostile-plugin --app-feature passkey/demo-log          # the video build
+cargo xtask dabao passkey hostile-plugin --app-feature passkey/demo-log --app-feature passkey/debug-auto-approve
 ```
 
-On `dabao`, every app named on the command line goes into the detached `apps.uf2`, so both land there. Together they make `apps.img` 516,864 bytes of the 893,696-byte app region. The keystore (with the slot lock) is in `xous.uf2`.
+On `dabao`, every app named on the command line goes into the detached `apps.uf2`. The video build makes `apps.img` 586,496 bytes of the 893,696-byte app region. The keystore, with the slot lock, is in `xous.uf2`. Kernel image: 1,135,120 bytes, 2,248,944 free.
+
+`demo-log` makes the passkey log its key buffer's virtual and physical address and the master key hex at boot, and serve those addresses to the plugin. `debug-auto-approve` skips the captouch wait. The touch pad is BIO pin 1 (`TOUCH_PIN` in `apps-dabao/passkey/src/env/xous.rs`). Don't put `dabao-console` in the same image: both use BIO FIFO3, and whichever process loses panics.
+
+Plugin serial lines, in run order (attack 1 faults the process, so it runs last):
+
+```
+[ATTACK 2] map_memory passkey PA REFUSED: map_memory(0x...) -> MemoryInUse
+[ATTACK 3] keystore AppKeyOp on passkey slots REFUSED slot 128: AccessDenied   (STOLEN ... on stock keystore)
+[ATTACK 1] read passkey key VA reading 0x... now; if the next line is a kernel PROGRAM HALT, the MMU stopped it
+PROGRAM HALT: CPU Exception on PID n
+```
+
+For the stock-keystore half of the video, build on a throwaway branch with `git revert d72df459` (the slot lock commit). The keystore lives in `xous.uf2`, so `apps.uf2` is the same for both.
+
+Baremetal comparison: `cargo xtask bao1x-baremetal-dabao`, flash `target/riscv32imac-unknown-none-elf/release/baremetal.uf2`, then type `keyleak` in the serial console. This replaces the Xous loader; re-copy all three Xous `.uf2` files to go back.
 
 Host tests:
 
