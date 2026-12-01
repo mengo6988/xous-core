@@ -1,0 +1,7 @@
+[package]
+name = "passkey-demo-api"
+version = "0.1.0"
+edition = "2021"
+description = "Constants shared by the passkey app, the hostile plugin and the keystore slot-lock demo"
+
+[dependencies]
