@@ -64,6 +64,9 @@ board-dabao = [
 ]
 # Board: approve every user-presence check without a touch. Never in a release image.
 debug-auto-approve = []
+# Board: log the master-key buffer's addresses and bytes at boot and answer the hostile
+# plugin's OP_GET_KEY_ADDRESS (ticket 07). Demo builds only.
+demo-log = ["xous/v2p"]
 # Host tests: the CTAP core with an in-memory app-key store. `cargo test -p passkey --features hosted`
 hosted = []
 

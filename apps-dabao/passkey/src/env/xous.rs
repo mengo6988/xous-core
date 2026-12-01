@@ -113,6 +113,15 @@ impl AppKeys for KeystoreAppKeys {
     }
 }
 
+#[cfg(feature = "demo-log")]
+impl KeystoreAppKeys {
+    /// Virtual address of the key buffer and the two master-key slots it holds, for the demo log.
+    /// Only meaningful after `storage::init` has filled the cache.
+    pub fn demo_master_keys(&self) -> (usize, [[u8; 32]; 2]) {
+        (self.cache.as_ptr() as usize, [self.cache[0], self.cache[1]])
+    }
+}
+
 pub struct XousEnv {
     rng: XousRng256,
     store: Store,
