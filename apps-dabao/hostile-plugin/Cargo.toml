@@ -1,0 +1,26 @@
+[package]
+name = "hostile-plugin"
+version = "0.1.0"
+edition = "2021"
+description = "Hostile detached app that tries three ways to steal the passkey's keys and fails (MMU demo)"
+
+[dependencies]
+log = "0.4.14"
+xous = "0.9.71"
+xous-ipc = "0.10.12"
+log-server = { package = "xous-api-log", version = "0.1.71" }
+xous-names = { package = "xous-api-names", version = "0.9.73" }
+ticktimer = { package = "xous-api-ticktimer", version = "0.9.72" }
+utralib = { version = "0.1.27", optional = true, default-features = false }
+
+# Client for attack 3. `board-dabao` turns on keystore's `app-keys` feature, which
+# exposes `read_app_key`. Same dependency shape dabao-console uses.
+keystore = { path = "../../services/keystore", features = ["board-dabao"] }
+
+# Shared contract with apps-dabao/passkey: server name, opcode, slot indices, log labels.
+passkey-demo-api = { path = "../../libs/passkey-demo-api" }
+
+[features]
+bao1x = ["utralib/bao1x"]
+board-dabao = []
+default = []
