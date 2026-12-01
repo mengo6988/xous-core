@@ -43,6 +43,7 @@ rfc6979 = "0.2.0"
 
 [features]
 board-baosec = ["bao1x-hal-service"]
+board-dabao = ["bao1x-hal-service/board-dabao"]
 hosted-baosec = ["bao1x-emu"]
 with_ctap1 = []
 derive_debug = []
