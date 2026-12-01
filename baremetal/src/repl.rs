@@ -1008,6 +1008,8 @@ impl Repl {
                     crate::println!("Sha512 failed: {:x?}", digest);
                 }
             }
+            #[cfg(feature = "bao1x")]
+            "keyleak" => crate::key_leak::run(),
             #[cfg(feature = "dabao-selftest")]
             "dbtest" => {
                 crate::dabao_selftest::dabao_selftest();
@@ -1361,7 +1363,7 @@ impl Repl {
                 crate::println!("Command not recognized: {}", cmd);
                 crate::print!("Commands include: echo, poke, peek, bogomips");
                 #[cfg(feature = "bao1x")]
-                crate::print!(", rram, clocks");
+                crate::print!(", rram, clocks, keyleak");
                 #[cfg(not(feature = "bao1x"))]
                 crate::print!(", mon");
                 #[cfg(feature = "bao1x-bio")]

@@ -12,6 +12,7 @@ pub mod debug;
 #[cfg(feature = "factory-utils")]
 pub mod factory_utils;
 pub mod irq;
+pub mod key_leak;
 #[cfg(feature = "bao1x-usb")]
 pub mod usb;
 
