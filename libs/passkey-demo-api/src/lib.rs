@@ -1,13 +1,14 @@
 //! Constants shared by `apps-dabao/passkey`, `apps-dabao/hostile-plugin` and the keystore slot lock.
 //!
-//! App-key indices are relative: the keystore adds `APPLICATION.get_base()` (384), so index 0 is
-//! absolute RRAM slot 384. Each slot holds 32 bytes.
+//! App-key indices are relative: the keystore adds `APPLICATION.get_base()` (384), so index 128 is
+//! absolute RRAM slot 512. Each slot holds 32 bytes. Relative 0..123 are taken by dabao-console's
+//! BIO config (`APP_BIO_*` in `libs/bao1x-api/src/offsets/dabao.rs`).
 #![no_std]
 
 /// CTAP master keys (64 bytes, OpenSK store key 2046) split over two slots.
-pub const APPKEY_MASTER_KEYS: [usize; 2] = [0, 1];
+pub const APPKEY_MASTER_KEYS: [usize; 2] = [128, 129];
 /// CTAP `CRED_RANDOM_SECRET` (32 bytes, OpenSK store key 2041).
-pub const APPKEY_CRED_RANDOM: usize = 2;
+pub const APPKEY_CRED_RANDOM: usize = 130;
 /// Every slot the passkey owns, in boot order. The keystore lock and attack 3 both use this.
 pub const PASSKEY_APPKEY_SLOTS: [usize; 3] = [APPKEY_MASTER_KEYS[0], APPKEY_MASTER_KEYS[1], APPKEY_CRED_RANDOM];
 

@@ -2,13 +2,14 @@
 //!
 //! Slot numbers come from `passkey_demo_api` (shared with the hostile plugin and the keystore
 //! slot lock, tickets 07 and 08). Indices are relative; the keystore adds base 384, so these are
-//! absolute RRAM slots 384, 385 and 386.
+//! absolute RRAM slots 512, 513 and 514. Relative 0..123 belong to dabao-console's BIO config
+//! (`APP_BIO_*` in `libs/bao1x-api/src/offsets/dabao.rs`), so the passkey starts at 128.
 //!
 //! | relative slot | absolute | contents                                           | OpenSK store key |
 //! |---------------|----------|----------------------------------------------------|------------------|
-//! | 0             | 384      | master key, encryption half (`APPKEY_MASTER_KEYS[0]`)     | 2046 |
-//! | 1             | 385      | master key, authentication half (`APPKEY_MASTER_KEYS[1]`) | 2046 |
-//! | 2             | 386      | CredRandom seed (`APPKEY_CRED_RANDOM`)             | 2041             |
+//! | 128           | 512      | master key, encryption half (`APPKEY_MASTER_KEYS[0]`)     | 2046 |
+//! | 129           | 513      | master key, authentication half (`APPKEY_MASTER_KEYS[1]`) | 2046 |
+//! | 130           | 514      | CredRandom seed (`APPKEY_CRED_RANDOM`)             | 2041             |
 //!
 //! OpenSK keeps 64 bytes of CredRandom (one half with UV, one without). We persist one 32-byte
 //! seed and derive both halves with HMAC-SHA256 (see `ctap::storage::cred_random_secret`).
