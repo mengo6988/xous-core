@@ -27,3 +27,24 @@ cargo xtask dabao dabao-console
 ```
 
 Writes `loader.uf2`, `xous.uf2` and `apps.uf2` to `target/riscv32imac-unknown-xous-elf/release/`. The baseline kernel image is 1,131,024 bytes with 2,253,040 bytes free. To flash, hold `PROG`, plug in the board and copy the three files to the drive it mounts (see `README-baochip.md`).
+
+If a board build panics in `xtask/src/builder.rs` with `index out of bounds: the len is 0 but the index is 0`, `target/SVD_PATH` is empty. That happened to us after running `baosec-emu`, because utralib's build script writes the file and did not rerun. Force it:
+
+```sh
+cargo clean --release --target riscv32imac-unknown-xous-elf -p utralib
+```
+
+## Passkey demo image
+
+```sh
+cargo xtask dabao passkey hostile-plugin
+```
+
+On `dabao`, every app named on the command line goes into the detached `apps.uf2`, so both land there. Together they make `apps.img` 516,864 bytes of the 893,696-byte app region. The keystore (with the slot lock) is in `xous.uf2`.
+
+Host tests:
+
+```sh
+cargo test -p passkey --features hosted
+rustc --edition 2021 --test services/keystore/src/slot_lock.rs -o /tmp/slot_lock_test && /tmp/slot_lock_test
+```
