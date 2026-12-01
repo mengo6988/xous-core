@@ -1,6 +1,8 @@
 use keystore_api::*;
 
 mod platform;
+#[cfg(any(feature = "app-keys", test))]
+mod slot_lock;
 
 fn main() -> ! {
     #[cfg(feature = "debug-hal")]

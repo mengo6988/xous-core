@@ -29,6 +29,10 @@ pub fn keystore(sid: SID) -> ! {
     #[cfg(feature = "swap")]
     let xns = xous_names::XousNames::new().unwrap();
 
+    // app-key slots lock to the first PID that touches them after boot (trust on first use)
+    #[cfg(feature = "app-keys")]
+    let mut slot_lock = crate::slot_lock::SlotLock::new(bao1x_api::common::APPLICATION.len());
+
     let mut msg_opt = None;
 
     // allow preemption once the keystore has claimed locks on all its critical resources
@@ -165,6 +169,18 @@ pub fn keystore(sid: SID) -> ! {
             }
             #[cfg(feature = "app-keys")]
             Opcode::AppKeyOp => {
+                let pid = msg.sender.pid();
+                let mut owns_slot = |index: usize| {
+                    let Err(owner) = slot_lock.check(index, pid) else { return true };
+                    log::warn!(
+                        "keystore: DENY AppKeyOp slot {} (idx {}) from PID {}, owned by PID {}",
+                        index.saturating_add(bao1x_api::common::APPLICATION.get_base()),
+                        index,
+                        pid.map_or(0, |p| p.get()),
+                        owner.map_or(0, |p| p.get()),
+                    );
+                    false
+                };
                 if let Some(mem) = msg.body.memory_message_mut() {
                     let mut buffer = unsafe { Buffer::from_memory_message_mut(mem) };
                     // as_flat saves a copy step, but we have to deserialize some enums manually
@@ -173,6 +189,8 @@ pub fn keystore(sid: SID) -> ! {
                         AppKey::ReadRequest { guard, index } => {
                             if guard != APPKEY_GUARD {
                                 app_key = AppKey::InternalError;
+                            } else if !owns_slot(index) {
+                                app_key = AppKey::AccessDenied;
                             } else {
                                 match store.read_app_key(index) {
                                     Ok(d) => app_key = AppKey::ReadResponse { data: d },
@@ -184,6 +202,8 @@ pub fn keystore(sid: SID) -> ! {
                         AppKey::Write { guard, index, data } => {
                             if guard != APPKEY_GUARD {
                                 app_key = AppKey::InternalError
+                            } else if !owns_slot(index) {
+                                app_key = AppKey::AccessDenied;
                             } else {
                                 match store.write_app_key(&mut rram, index, data) {
                                     Ok(_) => app_key = AppKey::Success,
