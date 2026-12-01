@@ -15,10 +15,6 @@
 
 use std::time::Instant;
 use std::time::Duration;
-#[cfg(feature="xous")]
-use crate::env::Env;
-#[cfg(feature="xous")]
-use crate::api::user_presence::UserPresence;
 
 #[derive(Debug, Copy, Clone)]
 pub enum TimedPermission {

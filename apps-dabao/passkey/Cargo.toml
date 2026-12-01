@@ -63,6 +63,7 @@ hosted = []
 xous = [] # marks xous-specific code segments deep inside the CTAP crate (kept from vault2)
 ed25519 = ["ed25519-compact"]
 debug_ctap = []
+std = [] # upstream cfg, never enabled
 fuzz = []
 autotest = []
 default = ["ed25519", "xous"]

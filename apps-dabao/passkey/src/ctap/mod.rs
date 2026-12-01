@@ -45,8 +45,7 @@ use data_formats::{
 use self::hid::ChannelID;
 use self::response::{
     AuthenticatorGetAssertionResponse, AuthenticatorGetInfoResponse,
-    AuthenticatorMakeCredentialResponse, AuthenticatorVendorConfigureResponse,
-    AuthenticatorVendorUpgradeInfoResponse, ResponseData,
+    AuthenticatorMakeCredentialResponse, ResponseData,
 };
 use self::status_code::Ctap2StatusCode;
 use self::timed_permission::TimedPermission;
@@ -65,7 +64,6 @@ use ctap_crypto::hmac::hmac_256;
 use ctap_crypto::sha256::Sha256;
 use ctap_crypto::{ecdsa, Hash256};
 use std::time::Duration;
-use ctap_crypto::rng256::Rng256;
 use cbor as cbor;
 use cbor::cbor_map_options;
 
@@ -172,20 +170,6 @@ pub fn cbor_read(encoded_cbor: &[u8]) -> Result<cbor::Value, Ctap2StatusCode> {
 fn cbor_write(value: cbor::Value, encoded_cbor: &mut Vec<u8>) -> Result<(), Ctap2StatusCode> {
     cbor::writer::write_nested(value, encoded_cbor, Some(MAX_CBOR_NESTING_DEPTH))
         .map_err(|_e| Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)
-}
-
-// This function is adapted from https://doc.rust-lang.org/nightly/src/core/str/mod.rs.html#2110
-// (as of 2020-01-20) and truncates to "max" bytes, not breaking the encoding.
-// We change the return value, since we don't need the bool.
-fn truncate_to_char_boundary(s: &str, mut max: usize) -> &str {
-    if max >= s.len() {
-        s
-    } else {
-        while !s.is_char_boundary(max) {
-            max -= 1;
-        }
-        &s[..max]
-    }
 }
 
 // Sends keepalive packet during user presence checking. If user agent replies with CANCEL response,
@@ -638,7 +622,7 @@ impl CtapState {
         let AuthenticatorMakeCredentialParameters {
             client_data_hash,
             rp,
-            user,
+            user: _, // only stored with resident credentials, which are not supported
             pub_key_cred_params,
             exclude_list,
             extensions,
