@@ -37,22 +37,25 @@ fn bytes_to_u32(bytes: [u8; 32]) -> [u32; 8] {
     result
 }
 
+#[cfg(any(feature = "board-baosec", feature = "board-dabao", feature = "hosted-baosec"))]
 pub struct XousRng256 {
-    #[cfg(feature = "board-baosec")]
+    #[cfg(any(feature = "board-baosec", feature = "board-dabao"))]
     trng: bao1x_hal_service::trng::Trng,
     #[cfg(feature = "hosted-baosec")]
     trng: bao1x_emu::trng::Trng,
 }
 
+#[cfg(any(feature = "board-baosec", feature = "board-dabao", feature = "hosted-baosec"))]
 impl XousRng256 {
     pub fn new(xns: &xous_names::XousNames) -> Self {
-        #[cfg(feature = "board-baosec")]
+        #[cfg(any(feature = "board-baosec", feature = "board-dabao"))]
         let ret = XousRng256 { trng: bao1x_hal_service::trng::Trng::new(xns).unwrap() };
         #[cfg(feature = "hosted-baosec")]
         let ret = XousRng256 { trng: bao1x_emu::trng::Trng::new(xns).unwrap() };
         ret
     }
 }
+#[cfg(any(feature = "board-baosec", feature = "board-dabao", feature = "hosted-baosec"))]
 impl Rng256 for XousRng256 {
     fn gen_uniform_u8x32(&mut self) -> [u8; 32] {
         let mut buf: [u8; 32] = [Default::default(); 32];

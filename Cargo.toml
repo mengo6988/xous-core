@@ -139,6 +139,7 @@ members = [
   "services/swaptest2",
   "apps-dabao/bio-stream",
   "apps-dabao/hostile-plugin",
+  "apps-dabao/passkey",
   "libs/passkey-demo-api",
   "bao1x-boot/slh-dsa-bao1x",
   "primordial",
