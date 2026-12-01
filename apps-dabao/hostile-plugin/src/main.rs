@@ -98,6 +98,8 @@ fn query_key_addrs(xns: &xous_names::XousNames, tt: &ticktimer::Ticktimer) -> Op
 /// `claim_page` rejects a page owned by another PID with `MemoryInUse` (error 4,
 /// kernel/src/mem.rs).
 fn attack2_map_memory(pa: usize) {
+    // map_memory wants a page base; the passkey may report the buffer's offset within its page
+    let pa = pa & !0xFFF;
     let Some(phys) = xous::MemoryAddress::new(pa) else {
         log::info!("{} SKIPPED: passkey reported a null physical address", LABEL_ATTACK2);
         return;
