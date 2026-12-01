@@ -29,12 +29,6 @@ use std::vec;
 use std::vec::Vec;
 use arrayref::{array_ref, array_refs};
 use std::time::Duration;
-#[cfg(test)]
-use enum_iterator::IntoEnumIterator;
-
-use crate::vault_api::{
-    COMMAND_BACKUP_TOTP_CODES, COMMAND_RESTORE_TOTP_CODES, COMMAND_RESET_SESSION
-};
 
 pub type HidPacket = [u8; 64];
 pub type ChannelID = [u8; 4];
@@ -43,7 +37,6 @@ pub type ChannelID = [u8; 4];
 ///
 /// See section 11.2.9. of FIDO 2.1 (2021-06-15).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(test, derive(IntoEnumIterator))]
 pub enum CtapHidCommand {
     Ping = 0x01,
     Msg = 0x03,
@@ -55,10 +48,6 @@ pub enum CtapHidCommand {
     Cancel = 0x11,
     Keepalive = 0x3B,
     Error = 0x3F,
-    // The vendor range starts here, going from 0x40 to 0x7F.
-    RestoreTotpCodes = COMMAND_RESTORE_TOTP_CODES as _,
-    BackupTotpCodes = COMMAND_BACKUP_TOTP_CODES as _,
-    ResetSession = COMMAND_RESET_SESSION as _,
 }
 
 impl From<u8> for CtapHidCommand {
@@ -72,9 +61,6 @@ impl From<u8> for CtapHidCommand {
             x if x == CtapHidCommand::Cbor as u8 => CtapHidCommand::Cbor,
             x if x == CtapHidCommand::Cancel as u8 => CtapHidCommand::Cancel,
             x if x == CtapHidCommand::Keepalive as u8 => CtapHidCommand::Keepalive,
-            x if x == CtapHidCommand::RestoreTotpCodes as u8 => CtapHidCommand::RestoreTotpCodes,
-            x if x == CtapHidCommand::BackupTotpCodes as u8 => CtapHidCommand::BackupTotpCodes,
-            x if x == CtapHidCommand::ResetSession as u8 => CtapHidCommand::ResetSession,
             // This includes the actual error code 0x3F. Error is not used for incoming packets in
             // the specification, so we can safely reuse it for unknown bytes.
             _ => CtapHidCommand::Error,
@@ -204,7 +190,6 @@ impl CtapHid {
 
     pub const CAPABILITY_WINK: u8 = 0x01;
     pub const CAPABILITY_CBOR: u8 = 0x04;
-    #[cfg(any(not(feature = "with_ctap1"), feature = "vendor_hid"))]
     pub const CAPABILITY_NMSG: u8 = 0x08;
 
     // TODO: Is this timeout duration specified?
@@ -326,11 +311,6 @@ impl CtapHid {
                 None
             }
             CtapHidCommand::Wink => Some(message),
-            CtapHidCommand::BackupTotpCodes |
-            CtapHidCommand::RestoreTotpCodes |
-            CtapHidCommand::ResetSession => {
-                Some(message)
-            }
             _ => {
                 // Unknown or unsupported command.
                 Some(CtapHid::error_message(cid, CtapHidError::InvalidCmd))
@@ -427,228 +407,5 @@ impl CtapHid {
             },
             [0x00, 0x00, 0x00, 0x01],
         )
-    }
-}
-
-#[cfg(test)]
-mod test {
-    use super::*;
-    use crate::env::test::TestEnv;
-
-    #[test]
-    fn test_split_assemble() {
-        let mut env = TestEnv::new();
-        for payload_len in 0..7609 {
-            let message = Message {
-                cid: [0x12, 0x34, 0x56, 0x78],
-                cmd: CtapHidCommand::Cbor,
-                payload: vec![0xFF; payload_len],
-            };
-
-            let mut messages = Vec::new();
-            let mut assembler = MessageAssembler::new();
-            for packet in HidPacketIterator::new(message.clone()).unwrap() {
-                match assembler.parse_packet(&mut env, &packet, Instant::new(0)) {
-                    Ok(Some(msg)) => messages.push(msg),
-                    Ok(None) => (),
-                    Err(_) => panic!("Couldn't assemble packet: {:02x?}", &packet as &[u8]),
-                }
-            }
-
-            assert_eq!(messages, vec![message]);
-        }
-    }
-
-    #[test]
-    fn test_spurious_continuation_packet() {
-        let mut env = TestEnv::new();
-        let mut ctap_hid = CtapHid::new(0x0D);
-        let mut packet = [0x00; 64];
-        packet[0..7].copy_from_slice(&[0xC1, 0xC1, 0xC1, 0xC1, 0x00, 0x51, 0x51]);
-        // Continuation packets are silently ignored.
-        assert_eq!(
-            ctap_hid.parse_packet(&mut env, &packet, Instant::new(0)),
-            None
-        );
-    }
-
-    #[test]
-    fn test_command_init() {
-        let mut ctap_hid = CtapHid::new(0x0D);
-        let init_message = Message {
-            cid: CtapHid::CHANNEL_BROADCAST,
-            cmd: CtapHidCommand::Init,
-            payload: vec![0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0],
-        };
-        let reply = ctap_hid.preprocess_message(init_message);
-        assert_eq!(
-            reply,
-            Some(Message {
-                cid: CtapHid::CHANNEL_BROADCAST,
-                cmd: CtapHidCommand::Init,
-                payload: vec![
-                    0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0, // Nonce
-                    0x00, 0x00, 0x00, 0x01, // Allocated CID
-                    0x02, // Protocol version
-                    0x01, 0x00, 0x00, // Device version
-                    0x0D, // Capabilities
-                ]
-            })
-        );
-    }
-
-    #[test]
-    fn test_command_init_for_sync() {
-        let mut env = TestEnv::new();
-        let (mut ctap_hid, cid) = CtapHid::new_initialized();
-
-        // Ping packet with a length longer than one packet.
-        let mut packet1 = [0x51; 64];
-        packet1[..4].copy_from_slice(&cid);
-        packet1[4..7].copy_from_slice(&[0x81, 0x02, 0x00]);
-        // Init packet on the same channel.
-        let mut packet2 = [0x00; 64];
-        packet2[..4].copy_from_slice(&cid);
-        packet2[4..15].copy_from_slice(&[
-            0x86, 0x00, 0x08, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0,
-        ]);
-        assert_eq!(
-            ctap_hid.parse_packet(&mut env, &packet1, Instant::new(0)),
-            None
-        );
-        assert_eq!(
-            ctap_hid.parse_packet(&mut env, &packet2, Instant::new(0)),
-            Some(Message {
-                cid,
-                cmd: CtapHidCommand::Init,
-                payload: vec![
-                    0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0, // Nonce
-                    cid[0], cid[1], cid[2], cid[3], // Allocated CID
-                    0x02,   // Protocol version
-                    0x01, 0x00, 0x00, // Device version
-                    0x0D, // Capabilities
-                ]
-            })
-        );
-    }
-
-    #[test]
-    fn test_command_ping() {
-        let mut env = TestEnv::new();
-        let (mut ctap_hid, cid) = CtapHid::new_initialized();
-
-        let mut ping_packet = [0x00; 64];
-        ping_packet[..4].copy_from_slice(&cid);
-        ping_packet[4..9].copy_from_slice(&[0x81, 0x00, 0x02, 0x99, 0x99]);
-        assert_eq!(
-            ctap_hid.parse_packet(&mut env, &ping_packet, Instant::new(0)),
-            Some(Message {
-                cid,
-                cmd: CtapHidCommand::Ping,
-                payload: vec![0x99, 0x99]
-            })
-        );
-    }
-
-    #[test]
-    fn test_command_cancel() {
-        let mut env = TestEnv::new();
-        let (mut ctap_hid, cid) = CtapHid::new_initialized();
-
-        let mut cancel_packet = [0x00; 64];
-        cancel_packet[..4].copy_from_slice(&cid);
-        cancel_packet[4..7].copy_from_slice(&[0x91, 0x00, 0x00]);
-
-        let response = ctap_hid.parse_packet(&mut env, &cancel_packet, Instant::new(0));
-        assert_eq!(response, None);
-    }
-
-    #[test]
-    fn test_split_message() {
-        let message = Message {
-            cid: [0x12, 0x34, 0x56, 0x78],
-            cmd: CtapHidCommand::Ping,
-            payload: vec![0x99, 0x99],
-        };
-        let mut response = CtapHid::split_message(message);
-        let mut expected_packet = [0x00; 64];
-        expected_packet[..9]
-            .copy_from_slice(&[0x12, 0x34, 0x56, 0x78, 0x81, 0x00, 0x02, 0x99, 0x99]);
-        assert_eq!(response.next(), Some(expected_packet));
-        assert_eq!(response.next(), None);
-    }
-
-    #[test]
-    fn test_split_message_too_large() {
-        let payload = vec![0xFF; 7609 + 1];
-        let message = Message {
-            cid: [0x12, 0x34, 0x56, 0x78],
-            cmd: CtapHidCommand::Cbor,
-            payload,
-        };
-        let mut response = CtapHid::split_message(message);
-        let mut expected_packet = [0x00; 64];
-        expected_packet[..8].copy_from_slice(&[0x12, 0x34, 0x56, 0x78, 0x90, 0x00, 0x01, 0xF2]);
-        assert_eq!(response.next(), Some(expected_packet));
-        assert_eq!(response.next(), None);
-    }
-
-    #[test]
-    fn test_keepalive() {
-        for &status in [KeepaliveStatus::Processing, KeepaliveStatus::UpNeeded].iter() {
-            let cid = [0x12, 0x34, 0x56, 0x78];
-            let mut response = CtapHid::keepalive(cid, status);
-            let mut expected_packet = [0x00; 64];
-            expected_packet[..8].copy_from_slice(&[
-                0x12,
-                0x34,
-                0x56,
-                0x78,
-                0xBB,
-                0x00,
-                0x01,
-                status as u8,
-            ]);
-            assert_eq!(response.next(), Some(expected_packet));
-            assert_eq!(response.next(), None);
-        }
-    }
-
-    #[test]
-    fn test_process_single_packet() {
-        let cid = [0x12, 0x34, 0x56, 0x78];
-        let mut packet = [0x00; 64];
-        packet[..4].copy_from_slice(&cid);
-        packet[4..9].copy_from_slice(&[0x81, 0x00, 0x02, 0x99, 0x99]);
-        let (processed_cid, processed_packet) = CtapHid::process_single_packet(&packet);
-        assert_eq!(processed_cid, cid);
-        let expected_packet = ProcessedPacket::InitPacket {
-            cmd: CtapHidCommand::Ping as u8,
-            len: 2,
-            data: array_ref!(packet, 7, 57),
-        };
-        assert_eq!(processed_packet, expected_packet);
-    }
-
-    #[test]
-    fn test_from_ctap_hid_command() {
-        // 0x3E is unassigned.
-        assert_eq!(CtapHidCommand::from(0x3E), CtapHidCommand::Error);
-        for command in CtapHidCommand::into_enum_iter() {
-            assert_eq!(CtapHidCommand::from(command as u8), command);
-        }
-    }
-
-    #[test]
-    fn test_error_message() {
-        let cid = [0x12, 0x34, 0x56, 0x78];
-        assert_eq!(
-            CtapHid::error_message(cid, CtapHidError::InvalidCmd),
-            Message {
-                cid,
-                cmd: CtapHidCommand::Error,
-                payload: vec![0x01],
-            }
-        );
     }
 }

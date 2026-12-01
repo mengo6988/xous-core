@@ -26,16 +26,18 @@ use crate::ctap::data_formats::{
     extract_array, extract_text_string, PublicKeyCredentialSource, PublicKeyCredentialUserEntity,
 };
 use crate::ctap::status_code::Ctap2StatusCode;
-use crate::ctap::{key_material, INITIAL_SIGNATURE_COUNTER};
+use crate::ctap::key_material;
 use crate::env::Env;
 use std::string::String;
 use std::vec;
 use std::vec::Vec;
+use crate::api::app_keys::{self, APPKEY_CRED_RANDOM};
+use crate::store::{StoreError, StoreUpdate};
 use arrayref::array_ref;
-use core::cmp;
 use core::convert::TryInto;
-use persistent_store::{fragment, StoreUpdate};
+use ctap_crypto::hmac::hmac_256;
 use ctap_crypto::rng256::Rng256;
+use ctap_crypto::sha256::Sha256;
 use cbor::cbor_array_vec;
 
 /// Wrapper for PIN properties.
@@ -49,20 +51,19 @@ struct PinProperties {
 
 /// Initializes the store by creating missing objects.
 pub fn init(env: &mut impl Env) -> Result<(), Ctap2StatusCode> {
-    // Generate and store the CredRandom secrets if they are missing.
-    if env.store().find_handle(key::CRED_RANDOM_SECRET)?.is_none() {
-        let cred_random_with_uv = env.rng().gen_uniform_u8x32();
-        let cred_random_without_uv = env.rng().gen_uniform_u8x32();
-        let mut cred_random = Vec::with_capacity(64);
-        cred_random.extend_from_slice(&cred_random_without_uv);
-        cred_random.extend_from_slice(&cred_random_with_uv);
-        env.store().insert(key::CRED_RANDOM_SECRET, &cred_random)?;
-    }
-
-    if env.store().find_handle(key::AAGUID)?.is_none() {
-        set_aaguid(env, key_material::AAGUID)?;
-    }
+    // Generate and store the CredRandom seed if it is missing (first boot).
+    cred_random_seed(env)?;
+    // Master keys too, so first-boot slot writes happen at startup rather than mid-request.
+    env.key_store().key_handle_encryption()?;
+    env.key_store().key_handle_authentication()?;
     Ok(())
+}
+
+/// Reads the CredRandom seed from app-key slot `APPKEY_CRED_RANDOM`, creating it on first boot.
+fn cred_random_seed(env: &mut impl Env) -> Result<[u8; 32], Ctap2StatusCode> {
+    let fresh = env.rng().gen_uniform_u8x32();
+    app_keys::read_or_create(env.app_keys(), APPKEY_CRED_RANDOM, || fresh)
+        .map_err(|_| Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE)
 }
 
 /// Returns the credential at the given key.
@@ -228,7 +229,7 @@ pub fn remaining_credentials(env: &mut impl Env) -> Result<usize, Ctap2StatusCod
 pub fn iter_credentials<'a, E: Env>(
     env: &'a mut E,
     result: &'a mut Result<(), Ctap2StatusCode>,
-) -> Result<IterCredentials<'a, E>, Ctap2StatusCode> {
+) -> Result<IterCredentials<'a>, Ctap2StatusCode> {
     IterCredentials::new(env.store(), result)
 }
 
@@ -242,38 +243,20 @@ pub fn new_creation_order(env: &mut impl Env) -> Result<u64, Ctap2StatusCode> {
 }
 
 /// Returns the global signature counter.
-pub fn global_signature_counter(env: &mut impl Env) -> Result<u32, Ctap2StatusCode> {
-    match env.store().find(key::GLOBAL_SIGNATURE_COUNTER)? {
-        None => Ok(INITIAL_SIGNATURE_COUNTER),
-        Some(value) if value.len() == 4 => Ok(u32::from_ne_bytes(*array_ref!(&value, 0, 4))),
-        Some(_) => Err(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR),
-    }
+///
+/// Always 0: WebAuthn allows a zero counter for authenticators without one, and a RAM counter that
+/// resets on reboot would look like a cloned key to relying parties.
+pub fn global_signature_counter(_env: &mut impl Env) -> Result<u32, Ctap2StatusCode> {
+    Ok(0)
 }
 
-/// Increments the global signature counter.
-pub fn incr_global_signature_counter(
-    env: &mut impl Env,
-    increment: u32,
-) -> Result<(), Ctap2StatusCode> {
-    let old_value = global_signature_counter(env)?;
-    // In hopes that servers handle the wrapping gracefully.
-    let new_value = old_value.wrapping_add(increment);
-    env.store()
-        .insert(key::GLOBAL_SIGNATURE_COUNTER, &new_value.to_ne_bytes())?;
-    Ok(())
-}
-
-/// Returns the CredRandom secret.
+/// Returns the CredRandom secret for hmac-secret.
+///
+/// OpenSK stores two random halves (with and without UV). We persist one 32-byte seed and derive
+/// each half as HMAC-SHA256(seed, [has_uv]).
 pub fn cred_random_secret(env: &mut impl Env, has_uv: bool) -> Result<[u8; 32], Ctap2StatusCode> {
-    let cred_random_secret = env
-        .store()
-        .find(key::CRED_RANDOM_SECRET)?
-        .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
-    if cred_random_secret.len() != 64 {
-        return Err(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR);
-    }
-    let offset = if has_uv { 32 } else { 0 };
-    Ok(*array_ref![cred_random_secret, offset, 32])
+    let seed = cred_random_seed(env)?;
+    Ok(hmac_256::<Sha256>(&seed, &[has_uv as u8]))
 }
 
 /// Reads the PIN properties and wraps them into PinProperties.
@@ -393,71 +376,9 @@ pub fn set_min_pin_length_rp_ids(
     )?)
 }
 
-/// Reads the byte vector stored as the serialized large blobs array.
-///
-/// If too few bytes exist at that offset, return the maximum number
-/// available. This includes cases of offset being beyond the stored array.
-///
-/// If no large blob is committed to the store, get responds as if an empty
-/// CBOR array (0x80) was written, together with the 16 byte prefix of its
-/// SHA256, to a total length of 17 byte (which is the shortest legitimate
-/// large blob entry possible).
-pub fn get_large_blob_array(
-    env: &mut impl Env,
-    offset: usize,
-    byte_count: usize,
-) -> Result<Vec<u8>, Ctap2StatusCode> {
-    let byte_range = offset..offset + byte_count;
-    let output = fragment::read_range(env.store(), &key::LARGE_BLOB_SHARDS, byte_range)?;
-    Ok(output.unwrap_or_else(|| {
-        const EMPTY_LARGE_BLOB: [u8; 17] = [
-            0x80, 0x76, 0xBE, 0x8B, 0x52, 0x8D, 0x00, 0x75, 0xF7, 0xAA, 0xE9, 0x8D, 0x6F, 0xA5,
-            0x7A, 0x6D, 0x3C,
-        ];
-        let last_index = cmp::min(EMPTY_LARGE_BLOB.len(), offset + byte_count);
-        EMPTY_LARGE_BLOB
-            .get(offset..last_index)
-            .unwrap_or_default()
-            .to_vec()
-    }))
-}
-
-/// Sets a byte vector as the serialized large blobs array.
-pub fn commit_large_blob_array(
-    env: &mut impl Env,
-    large_blob_array: &[u8],
-) -> Result<(), Ctap2StatusCode> {
-    // This input should have been caught at caller level.
-    if large_blob_array.len() > env.customization().max_large_blob_array_size() {
-        return Err(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR);
-    }
-    Ok(fragment::write(
-        env.store(),
-        &key::LARGE_BLOB_SHARDS,
-        large_blob_array,
-    )?)
-}
-
-/// Returns the AAGUID.
-pub fn aaguid(env: &mut impl Env) -> Result<[u8; key_material::AAGUID_LENGTH], Ctap2StatusCode> {
-    let aaguid = env
-        .store()
-        .find(key::AAGUID)?
-        .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
-    if aaguid.len() != key_material::AAGUID_LENGTH {
-        return Err(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR);
-    }
-    Ok(*array_ref![aaguid, 0, key_material::AAGUID_LENGTH])
-}
-
-/// Sets the AAGUID.
-///
-/// If it is already defined, it is overwritten.
-pub fn set_aaguid(
-    env: &mut impl Env,
-    aaguid: &[u8; key_material::AAGUID_LENGTH],
-) -> Result<(), Ctap2StatusCode> {
-    Ok(env.store().insert(key::AAGUID, aaguid)?)
+/// Returns the AAGUID, a constant.
+pub fn aaguid(_env: &mut impl Env) -> Result<[u8; key_material::AAGUID_LENGTH], Ctap2StatusCode> {
+    Ok(*key_material::AAGUID)
 }
 
 /// Resets the store as for a CTAP reset.
@@ -532,33 +453,19 @@ pub fn toggle_always_uv(env: &mut impl Env) -> Result<(), Ctap2StatusCode> {
     }
 }
 
-impl From<persistent_store::StoreError> for Ctap2StatusCode {
-    fn from(error: persistent_store::StoreError) -> Ctap2StatusCode {
-        use persistent_store::StoreError;
-        match error {
-            // This error is expected. The store is full.
-            StoreError::NoCapacity => Ctap2StatusCode::CTAP2_ERR_KEY_STORE_FULL,
-            // This error is expected. The flash is out of life.
-            StoreError::NoLifetime => Ctap2StatusCode::CTAP2_ERR_KEY_STORE_FULL,
-            // This error is expected if we don't satisfy the store preconditions. For example we
-            // try to store a credential which is too long.
-            StoreError::InvalidArgument => Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR,
-            // This error is not expected. The storage has been tempered with. We could erase the
-            // storage.
-            StoreError::InvalidStorage => Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE,
-            // This error is not expected. The kernel is failing our syscalls.
-            StoreError::StorageError => Ctap2StatusCode::CTAP1_ERR_OTHER,
-        }
+impl From<StoreError> for Ctap2StatusCode {
+    fn from(error: StoreError) -> Ctap2StatusCode {
+        match error {}
     }
 }
 
 /// Iterator for credentials.
-pub struct IterCredentials<'a, E: Env> {
+pub struct IterCredentials<'a> {
     /// The store being iterated.
-    store: &'a persistent_store::Store<E::Storage>,
+    store: &'a crate::store::Store,
 
     /// The store iterator.
-    iter: persistent_store::StoreIter<'a>,
+    iter: crate::store::StoreIter<'a>,
 
     /// The iteration result.
     ///
@@ -567,10 +474,10 @@ pub struct IterCredentials<'a, E: Env> {
     result: &'a mut Result<(), Ctap2StatusCode>,
 }
 
-impl<'a, E: Env> IterCredentials<'a, E> {
+impl<'a> IterCredentials<'a> {
     /// Creates a credential iterator.
     fn new(
-        store: &'a persistent_store::Store<E::Storage>,
+        store: &'a crate::store::Store,
         result: &'a mut Result<(), Ctap2StatusCode>,
     ) -> Result<Self, Ctap2StatusCode> {
         let iter = store.iter()?;
@@ -594,7 +501,7 @@ impl<'a, E: Env> IterCredentials<'a, E> {
     }
 }
 
-impl<'a, E: Env> Iterator for IterCredentials<'a, E> {
+impl<'a> Iterator for IterCredentials<'a> {
     type Item = (usize, PublicKeyCredentialSource);
 
     fn next(&mut self) -> Option<(usize, PublicKeyCredentialSource)> {
@@ -644,539 +551,4 @@ fn serialize_min_pin_length_rp_ids(rp_ids: Vec<String>) -> Result<Vec<u8>, Ctap2
     let mut data = Vec::new();
     super::cbor_write(cbor_array_vec!(rp_ids), &mut data)?;
     Ok(data)
-}
-
-#[cfg(test)]
-mod test {
-    use super::*;
-    use crate::api::attestation_store::{self, Attestation, AttestationStore};
-    use crate::ctap::crypto_wrapper::PrivateKey;
-    use crate::ctap::data_formats::{
-        CredentialProtectionPolicy, PublicKeyCredentialSource, PublicKeyCredentialType,
-    };
-    use crate::env::test::TestEnv;
-    use ctap_crypto::rng256::Rng256;
-
-    fn create_credential_source(
-        env: &mut TestEnv,
-        rp_id: &str,
-        user_handle: Vec<u8>,
-    ) -> PublicKeyCredentialSource {
-        let private_key = PrivateKey::new_ecdsa(env);
-        PublicKeyCredentialSource {
-            key_type: PublicKeyCredentialType::PublicKey,
-            credential_id: env.rng().gen_uniform_u8x32().to_vec(),
-            private_key,
-            rp_id: String::from(rp_id),
-            user_handle,
-            user_display_name: None,
-            cred_protect_policy: None,
-            creation_order: 0,
-            user_name: None,
-            user_icon: None,
-            cred_blob: None,
-            large_blob_key: None,
-        }
-    }
-
-    #[test]
-    fn test_store() {
-        let mut env = TestEnv::new();
-        assert_eq!(count_credentials(&mut env).unwrap(), 0);
-        let credential_source = create_credential_source(&mut env, "example.com", vec![]);
-        assert!(store_credential(&mut env, credential_source).is_ok());
-        assert!(count_credentials(&mut env).unwrap() > 0);
-    }
-
-    #[test]
-    fn test_delete_credential() {
-        let mut env = TestEnv::new();
-        assert_eq!(count_credentials(&mut env).unwrap(), 0);
-
-        let mut credential_ids = vec![];
-        for i in 0..env.customization().max_supported_resident_keys() {
-            let user_handle = (i as u32).to_ne_bytes().to_vec();
-            let credential_source = create_credential_source(&mut env, "example.com", user_handle);
-            credential_ids.push(credential_source.credential_id.clone());
-            assert!(store_credential(&mut env, credential_source).is_ok());
-            assert_eq!(count_credentials(&mut env).unwrap(), i + 1);
-        }
-        let mut count = count_credentials(&mut env).unwrap();
-        for credential_id in credential_ids {
-            assert!(delete_credential(&mut env, &credential_id).is_ok());
-            count -= 1;
-            assert_eq!(count_credentials(&mut env).unwrap(), count);
-        }
-    }
-
-    #[test]
-    fn test_update_credential() {
-        let mut env = TestEnv::new();
-        let user = PublicKeyCredentialUserEntity {
-            // User ID is ignored.
-            user_id: vec![0x00],
-            user_name: Some("name".to_string()),
-            user_display_name: Some("display_name".to_string()),
-            user_icon: Some("icon".to_string()),
-        };
-        assert_eq!(
-            update_credential(&mut env, &[0x1D], user.clone()),
-            Err(Ctap2StatusCode::CTAP2_ERR_NO_CREDENTIALS)
-        );
-
-        let credential_source = create_credential_source(&mut env, "example.com", vec![0x1D]);
-        let credential_id = credential_source.credential_id.clone();
-        assert!(store_credential(&mut env, credential_source).is_ok());
-        let stored_credential = find_credential(&mut env, "example.com", &credential_id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(stored_credential.user_name, None);
-        assert_eq!(stored_credential.user_display_name, None);
-        assert_eq!(stored_credential.user_icon, None);
-        assert!(update_credential(&mut env, &credential_id, user.clone()).is_ok());
-        let stored_credential = find_credential(&mut env, "example.com", &credential_id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(stored_credential.user_name, user.user_name);
-        assert_eq!(stored_credential.user_display_name, user.user_display_name);
-        assert_eq!(stored_credential.user_icon, user.user_icon);
-    }
-
-    #[test]
-    fn test_credential_order() {
-        let mut env = TestEnv::new();
-        let credential_source = create_credential_source(&mut env, "example.com", vec![]);
-        let current_latest_creation = credential_source.creation_order;
-        assert!(store_credential(&mut env, credential_source).is_ok());
-        let mut credential_source = create_credential_source(&mut env, "example.com", vec![]);
-        credential_source.creation_order = new_creation_order(&mut env).unwrap();
-        assert!(credential_source.creation_order > current_latest_creation);
-        let current_latest_creation = credential_source.creation_order;
-        assert!(store_credential(&mut env, credential_source).is_ok());
-        assert!(new_creation_order(&mut env).unwrap() > current_latest_creation);
-    }
-
-    #[test]
-    fn test_fill_store() {
-        let mut env = TestEnv::new();
-        assert_eq!(count_credentials(&mut env).unwrap(), 0);
-
-        let max_supported_resident_keys = env.customization().max_supported_resident_keys();
-        for i in 0..max_supported_resident_keys {
-            let user_handle = (i as u32).to_ne_bytes().to_vec();
-            let credential_source = create_credential_source(&mut env, "example.com", user_handle);
-            assert!(store_credential(&mut env, credential_source).is_ok());
-            assert_eq!(count_credentials(&mut env).unwrap(), i + 1);
-        }
-        let credential_source = create_credential_source(
-            &mut env,
-            "example.com",
-            vec![max_supported_resident_keys as u8],
-        );
-        assert_eq!(
-            store_credential(&mut env, credential_source),
-            Err(Ctap2StatusCode::CTAP2_ERR_KEY_STORE_FULL)
-        );
-        assert_eq!(
-            count_credentials(&mut env).unwrap(),
-            max_supported_resident_keys
-        );
-    }
-
-    #[test]
-    fn test_overwrite() {
-        let mut env = TestEnv::new();
-        init(&mut env).unwrap();
-
-        assert_eq!(count_credentials(&mut env).unwrap(), 0);
-        // These should have different IDs.
-        let credential_source0 = create_credential_source(&mut env, "example.com", vec![0x00]);
-        let credential_source1 = create_credential_source(&mut env, "example.com", vec![0x00]);
-        let credential_id0 = credential_source0.credential_id.clone();
-        let credential_id1 = credential_source1.credential_id.clone();
-
-        assert!(store_credential(&mut env, credential_source0).is_ok());
-        assert!(store_credential(&mut env, credential_source1).is_ok());
-        assert_eq!(count_credentials(&mut env).unwrap(), 1);
-        assert!(find_credential(&mut env, "example.com", &credential_id0)
-            .unwrap()
-            .is_none());
-        assert!(find_credential(&mut env, "example.com", &credential_id1)
-            .unwrap()
-            .is_some());
-
-        reset(&mut env).unwrap();
-        let max_supported_resident_keys = env.customization().max_supported_resident_keys();
-        for i in 0..max_supported_resident_keys {
-            let user_handle = (i as u32).to_ne_bytes().to_vec();
-            let credential_source = create_credential_source(&mut env, "example.com", user_handle);
-            assert!(store_credential(&mut env, credential_source).is_ok());
-            assert_eq!(count_credentials(&mut env).unwrap(), i + 1);
-        }
-        let credential_source = create_credential_source(
-            &mut env,
-            "example.com",
-            vec![max_supported_resident_keys as u8],
-        );
-        assert_eq!(
-            store_credential(&mut env, credential_source),
-            Err(Ctap2StatusCode::CTAP2_ERR_KEY_STORE_FULL)
-        );
-        assert_eq!(
-            count_credentials(&mut env).unwrap(),
-            max_supported_resident_keys
-        );
-    }
-
-    #[test]
-    fn test_get_credential() {
-        let mut env = TestEnv::new();
-        let credential_source0 = create_credential_source(&mut env, "example.com", vec![0x00]);
-        let credential_source1 = create_credential_source(&mut env, "example.com", vec![0x01]);
-        let credential_source2 =
-            create_credential_source(&mut env, "another.example.com", vec![0x02]);
-        let credential_sources = vec![credential_source0, credential_source1, credential_source2];
-        for credential_source in credential_sources.into_iter() {
-            let cred_id = credential_source.credential_id.clone();
-            assert!(store_credential(&mut env, credential_source).is_ok());
-            let (key, _) = find_credential_item(&mut env, &cred_id).unwrap();
-            let cred = get_credential(&mut env, key).unwrap();
-            assert_eq!(&cred_id, &cred.credential_id);
-        }
-    }
-
-    #[test]
-    fn test_find() {
-        let mut env = TestEnv::new();
-        assert_eq!(count_credentials(&mut env).unwrap(), 0);
-        let credential_source0 = create_credential_source(&mut env, "example.com", vec![0x00]);
-        let credential_source1 = create_credential_source(&mut env, "example.com", vec![0x01]);
-        let id0 = credential_source0.credential_id.clone();
-        let key0 = credential_source0.private_key.clone();
-        assert!(store_credential(&mut env, credential_source0).is_ok());
-        assert!(store_credential(&mut env, credential_source1).is_ok());
-
-        let no_credential = find_credential(&mut env, "another.example.com", &id0).unwrap();
-        assert_eq!(no_credential, None);
-        let found_credential = find_credential(&mut env, "example.com", &id0).unwrap();
-        let expected_credential = PublicKeyCredentialSource {
-            key_type: PublicKeyCredentialType::PublicKey,
-            credential_id: id0,
-            private_key: key0,
-            rp_id: String::from("example.com"),
-            user_handle: vec![0x00],
-            user_display_name: None,
-            cred_protect_policy: None,
-            creation_order: 0,
-            user_name: None,
-            user_icon: None,
-            cred_blob: None,
-            large_blob_key: None,
-        };
-        assert_eq!(found_credential, Some(expected_credential));
-    }
-
-    #[test]
-    fn test_cred_random_secret() {
-        let mut env = TestEnv::new();
-        init(&mut env).unwrap();
-
-        // CredRandom secrets stay the same within the same CTAP reset cycle.
-        let cred_random_with_uv_1 = cred_random_secret(&mut env, true).unwrap();
-        let cred_random_without_uv_1 = cred_random_secret(&mut env, false).unwrap();
-        let cred_random_with_uv_2 = cred_random_secret(&mut env, true).unwrap();
-        let cred_random_without_uv_2 = cred_random_secret(&mut env, false).unwrap();
-        assert_eq!(cred_random_with_uv_1, cred_random_with_uv_2);
-        assert_eq!(cred_random_without_uv_1, cred_random_without_uv_2);
-
-        // CredRandom secrets change after reset. This test may fail if the random generator produces the
-        // same keys.
-        reset(&mut env).unwrap();
-        let cred_random_with_uv_3 = cred_random_secret(&mut env, true).unwrap();
-        let cred_random_without_uv_3 = cred_random_secret(&mut env, false).unwrap();
-        assert!(cred_random_with_uv_1 != cred_random_with_uv_3);
-        assert!(cred_random_without_uv_1 != cred_random_without_uv_3);
-    }
-
-    #[test]
-    fn test_pin_hash_and_length() {
-        let mut env = TestEnv::new();
-
-        // Pin hash is initially not set.
-        assert!(pin_hash(&mut env).unwrap().is_none());
-        assert!(pin_code_point_length(&mut env).unwrap().is_none());
-
-        // Setting the pin sets the pin hash.
-        let random_data = env.rng().gen_uniform_u8x32();
-        assert_eq!(random_data.len(), 2 * PIN_AUTH_LENGTH);
-        let pin_hash_1 = *array_ref!(random_data, 0, PIN_AUTH_LENGTH);
-        let pin_hash_2 = *array_ref!(random_data, PIN_AUTH_LENGTH, PIN_AUTH_LENGTH);
-        let pin_length_1 = 4;
-        let pin_length_2 = 63;
-        set_pin(&mut env, &pin_hash_1, pin_length_1).unwrap();
-        assert_eq!(pin_hash(&mut env).unwrap(), Some(pin_hash_1));
-        assert_eq!(pin_code_point_length(&mut env).unwrap(), Some(pin_length_1));
-        set_pin(&mut env, &pin_hash_2, pin_length_2).unwrap();
-        assert_eq!(pin_hash(&mut env).unwrap(), Some(pin_hash_2));
-        assert_eq!(pin_code_point_length(&mut env).unwrap(), Some(pin_length_2));
-
-        // Resetting the storage resets the pin hash.
-        reset(&mut env).unwrap();
-        assert!(pin_hash(&mut env).unwrap().is_none());
-        assert!(pin_code_point_length(&mut env).unwrap().is_none());
-    }
-
-    #[test]
-    fn test_pin_retries() {
-        let mut env = TestEnv::new();
-
-        // The pin retries is initially at the maximum.
-        assert_eq!(
-            pin_retries(&mut env),
-            Ok(env.customization().max_pin_retries())
-        );
-
-        // Decrementing the pin retries decrements the pin retries.
-        for retries in (0..env.customization().max_pin_retries()).rev() {
-            decr_pin_retries(&mut env).unwrap();
-            assert_eq!(pin_retries(&mut env), Ok(retries));
-        }
-
-        // Decrementing the pin retries after zero does not modify the pin retries.
-        decr_pin_retries(&mut env).unwrap();
-        assert_eq!(pin_retries(&mut env), Ok(0));
-
-        // Resetting the pin retries resets the pin retries.
-        reset_pin_retries(&mut env).unwrap();
-        assert_eq!(
-            pin_retries(&mut env),
-            Ok(env.customization().max_pin_retries())
-        );
-    }
-
-    #[test]
-    fn test_persistent_keys() {
-        let mut env = TestEnv::new();
-        init(&mut env).unwrap();
-
-        // Make sure the attestation are absent. There is no batch attestation in tests.
-        assert_eq!(
-            env.attestation_store().get(&attestation_store::Id::Batch),
-            Ok(None)
-        );
-
-        // Make sure the persistent keys are initialized to dummy values.
-        let dummy_attestation = Attestation {
-            private_key: [0x41; key_material::ATTESTATION_PRIVATE_KEY_LENGTH],
-            certificate: vec![0xdd; 20],
-        };
-        env.attestation_store()
-            .set(&attestation_store::Id::Batch, Some(&dummy_attestation))
-            .unwrap();
-        assert_eq!(&aaguid(&mut env).unwrap(), key_material::AAGUID);
-
-        // The persistent keys stay initialized and preserve their value after a reset.
-        reset(&mut env).unwrap();
-        assert_eq!(
-            env.attestation_store().get(&attestation_store::Id::Batch),
-            Ok(Some(dummy_attestation))
-        );
-        assert_eq!(&aaguid(&mut env).unwrap(), key_material::AAGUID);
-    }
-
-    #[test]
-    fn test_min_pin_length() {
-        let mut env = TestEnv::new();
-
-        // The minimum PIN length is initially at the default.
-        assert_eq!(
-            min_pin_length(&mut env).unwrap(),
-            env.customization().default_min_pin_length()
-        );
-
-        // Changes by the setter are reflected by the getter..
-        let new_min_pin_length = 8;
-        set_min_pin_length(&mut env, new_min_pin_length).unwrap();
-        assert_eq!(min_pin_length(&mut env).unwrap(), new_min_pin_length);
-    }
-
-    #[test]
-    fn test_min_pin_length_rp_ids() {
-        let mut env = TestEnv::new();
-
-        // The minimum PIN length RP IDs are initially at the default.
-        assert_eq!(
-            min_pin_length_rp_ids(&mut env).unwrap(),
-            env.customization().default_min_pin_length_rp_ids()
-        );
-
-        // Changes by the setter are reflected by the getter.
-        let mut rp_ids = vec![String::from("example.com")];
-        assert_eq!(set_min_pin_length_rp_ids(&mut env, rp_ids.clone()), Ok(()));
-        for rp_id in env.customization().default_min_pin_length_rp_ids() {
-            if !rp_ids.contains(&rp_id) {
-                rp_ids.push(rp_id);
-            }
-        }
-        assert_eq!(min_pin_length_rp_ids(&mut env).unwrap(), rp_ids);
-    }
-
-    #[test]
-    fn test_max_large_blob_array_size() {
-        let mut env = TestEnv::new();
-
-        assert!(
-            env.customization().max_large_blob_array_size()
-                <= env.store().max_value_length()
-                    * (key::LARGE_BLOB_SHARDS.end - key::LARGE_BLOB_SHARDS.start)
-        );
-    }
-
-    #[test]
-    fn test_commit_get_large_blob_array() {
-        let mut env = TestEnv::new();
-
-        let large_blob_array = vec![0x01, 0x02, 0x03];
-        assert!(commit_large_blob_array(&mut env, &large_blob_array).is_ok());
-        let restored_large_blob_array = get_large_blob_array(&mut env, 0, 1).unwrap();
-        assert_eq!(vec![0x01], restored_large_blob_array);
-        let restored_large_blob_array = get_large_blob_array(&mut env, 1, 1).unwrap();
-        assert_eq!(vec![0x02], restored_large_blob_array);
-        let restored_large_blob_array = get_large_blob_array(&mut env, 2, 1).unwrap();
-        assert_eq!(vec![0x03], restored_large_blob_array);
-        let restored_large_blob_array = get_large_blob_array(&mut env, 2, 2).unwrap();
-        assert_eq!(vec![0x03], restored_large_blob_array);
-        let restored_large_blob_array = get_large_blob_array(&mut env, 3, 1).unwrap();
-        assert_eq!(Vec::<u8>::new(), restored_large_blob_array);
-        let restored_large_blob_array = get_large_blob_array(&mut env, 4, 1).unwrap();
-        assert_eq!(Vec::<u8>::new(), restored_large_blob_array);
-    }
-
-    #[test]
-    fn test_commit_get_large_blob_array_overwrite() {
-        let mut env = TestEnv::new();
-
-        let large_blob_array = vec![0x11; 5];
-        assert!(commit_large_blob_array(&mut env, &large_blob_array).is_ok());
-        let large_blob_array = vec![0x22; 4];
-        assert!(commit_large_blob_array(&mut env, &large_blob_array).is_ok());
-        let restored_large_blob_array = get_large_blob_array(&mut env, 0, 5).unwrap();
-        assert_eq!(large_blob_array, restored_large_blob_array);
-        let restored_large_blob_array = get_large_blob_array(&mut env, 4, 1).unwrap();
-        assert_eq!(Vec::<u8>::new(), restored_large_blob_array);
-
-        assert!(commit_large_blob_array(&mut env, &[]).is_ok());
-        let restored_large_blob_array = get_large_blob_array(&mut env, 0, 20).unwrap();
-        // Committing an empty array resets to the default blob of 17 byte.
-        assert_eq!(restored_large_blob_array.len(), 17);
-    }
-
-    #[test]
-    fn test_commit_get_large_blob_array_no_commit() {
-        let mut env = TestEnv::new();
-
-        let empty_blob_array = vec![
-            0x80, 0x76, 0xBE, 0x8B, 0x52, 0x8D, 0x00, 0x75, 0xF7, 0xAA, 0xE9, 0x8D, 0x6F, 0xA5,
-            0x7A, 0x6D, 0x3C,
-        ];
-        let restored_large_blob_array = get_large_blob_array(&mut env, 0, 17).unwrap();
-        assert_eq!(empty_blob_array, restored_large_blob_array);
-        let restored_large_blob_array = get_large_blob_array(&mut env, 0, 1).unwrap();
-        assert_eq!(vec![0x80], restored_large_blob_array);
-        let restored_large_blob_array = get_large_blob_array(&mut env, 16, 1).unwrap();
-        assert_eq!(vec![0x3C], restored_large_blob_array);
-    }
-
-    #[test]
-    fn test_global_signature_counter() {
-        let mut env = TestEnv::new();
-
-        let mut counter_value = 1;
-        assert_eq!(global_signature_counter(&mut env).unwrap(), counter_value);
-        for increment in 1..10 {
-            assert!(incr_global_signature_counter(&mut env, increment).is_ok());
-            counter_value += increment;
-            assert_eq!(global_signature_counter(&mut env).unwrap(), counter_value);
-        }
-    }
-
-    #[test]
-    fn test_force_pin_change() {
-        let mut env = TestEnv::new();
-
-        assert!(!has_force_pin_change(&mut env).unwrap());
-        assert_eq!(force_pin_change(&mut env), Ok(()));
-        assert!(has_force_pin_change(&mut env).unwrap());
-        assert_eq!(set_pin(&mut env, &[0x88; 16], 8), Ok(()));
-        assert!(!has_force_pin_change(&mut env).unwrap());
-    }
-
-    #[test]
-    fn test_enterprise_attestation() {
-        let mut env = TestEnv::new();
-
-        let dummy_attestation = Attestation {
-            private_key: [0x41; key_material::ATTESTATION_PRIVATE_KEY_LENGTH],
-            certificate: vec![0xdd; 20],
-        };
-        env.attestation_store()
-            .set(&attestation_store::Id::Enterprise, Some(&dummy_attestation))
-            .unwrap();
-
-        assert!(!enterprise_attestation(&mut env).unwrap());
-        assert_eq!(enable_enterprise_attestation(&mut env), Ok(()));
-        assert!(enterprise_attestation(&mut env).unwrap());
-        reset(&mut env).unwrap();
-        assert!(!enterprise_attestation(&mut env).unwrap());
-    }
-
-    #[test]
-    fn test_always_uv() {
-        let mut env = TestEnv::new();
-
-        if env.customization().enforce_always_uv() {
-            assert!(has_always_uv(&mut env).unwrap());
-            assert_eq!(
-                toggle_always_uv(&mut env),
-                Err(Ctap2StatusCode::CTAP2_ERR_OPERATION_DENIED)
-            );
-        } else {
-            assert!(!has_always_uv(&mut env).unwrap());
-            assert_eq!(toggle_always_uv(&mut env), Ok(()));
-            assert!(has_always_uv(&mut env).unwrap());
-            assert_eq!(toggle_always_uv(&mut env), Ok(()));
-            assert!(!has_always_uv(&mut env).unwrap());
-        }
-    }
-
-    #[test]
-    fn test_serialize_deserialize_credential() {
-        let mut env = TestEnv::new();
-        let private_key = PrivateKey::new_ecdsa(&mut env);
-        let credential = PublicKeyCredentialSource {
-            key_type: PublicKeyCredentialType::PublicKey,
-            credential_id: env.rng().gen_uniform_u8x32().to_vec(),
-            private_key,
-            rp_id: String::from("example.com"),
-            user_handle: vec![0x00],
-            user_display_name: Some(String::from("Display Name")),
-            cred_protect_policy: Some(CredentialProtectionPolicy::UserVerificationOptional),
-            creation_order: 0,
-            user_name: Some(String::from("name")),
-            user_icon: Some(String::from("icon")),
-            cred_blob: Some(vec![0xCB]),
-            large_blob_key: Some(vec![0x1B]),
-        };
-        let serialized = serialize_credential(credential.clone()).unwrap();
-        let reconstructed = deserialize_credential(&serialized).unwrap();
-        assert_eq!(credential, reconstructed);
-    }
-
-    #[test]
-    fn test_serialize_deserialize_min_pin_length_rp_ids() {
-        let rp_ids = vec![String::from("example.com")];
-        let serialized = serialize_min_pin_length_rp_ids(rp_ids.clone()).unwrap();
-        let reconstructed = deserialize_min_pin_length_rp_ids(&serialized).unwrap();
-        assert_eq!(rp_ids, reconstructed);
-    }
 }

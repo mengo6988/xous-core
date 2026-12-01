@@ -14,10 +14,6 @@
 // limitations under the License.
 
 use std::time::Instant;
-#[cfg(feature = "with_ctap1")]
-use crate::ctap::ctap1;
-#[cfg(feature = "with_ctap1")]
-use crate::ctap::hid::ChannelID;
 use crate::ctap::hid::{
     CtapHid, CtapHidCommand, CtapHidError, HidPacket, HidPacketIterator, Message,
 };
@@ -31,19 +27,11 @@ pub struct MainHid {
     wink_permission: TimedPermission,
 }
 
-pub enum HidIterType {
-    Ctap(HidPacketIterator),
-    Vendor(Message),
-}
-
 impl MainHid {
     const WINK_TIMEOUT_DURATION: Duration = Duration::from_millis(5000);
 
     /// Instantiates a HID handler for CTAP1, CTAP2 and Wink.
     pub fn new() -> Self {
-        #[cfg(feature = "with_ctap1")]
-        let capabilities = CtapHid::CAPABILITY_WINK | CtapHid::CAPABILITY_CBOR;
-        #[cfg(not(feature = "with_ctap1"))]
         let capabilities =
             CtapHid::CAPABILITY_WINK | CtapHid::CAPABILITY_CBOR | CtapHid::CAPABILITY_NMSG;
 
@@ -62,22 +50,13 @@ impl MainHid {
         packet: &HidPacket,
         now: Instant,
         ctap_state: &mut CtapState,
-    ) -> HidIterType {
+    ) -> HidPacketIterator {
         if let Some(message) = self.hid.parse_packet(env, packet, now) {
             let processed_message = self.process_message(env, message, now, ctap_state);
-            match processed_message.cmd {
-                CtapHidCommand::RestoreTotpCodes |
-                CtapHidCommand::BackupTotpCodes |
-                CtapHidCommand::ResetSession => {
-                    HidIterType::Vendor(processed_message)
-                }
-                _ => {
-                    log::trace!("Sending message: {:02x?}", processed_message);
-                    HidIterType::Ctap(CtapHid::split_message(processed_message))
-                }
-            }
+            log::trace!("Sending message: {:02x?}", processed_message);
+            CtapHid::split_message(processed_message)
         } else {
-            HidIterType::Ctap(HidPacketIterator::none())
+            HidPacketIterator::none()
         }
     }
 
@@ -96,15 +75,8 @@ impl MainHid {
         match message.cmd {
             // CTAP 2.1 from 2021-06-15, section 11.2.9.1.1.
             CtapHidCommand::Msg => {
-                // If we don't have CTAP1 backward compatibilty, this command is invalid.
-                #[cfg(not(feature = "with_ctap1"))]
-                return CtapHid::error_message(cid, CtapHidError::InvalidCmd);
-
-                #[cfg(feature = "with_ctap1")]
-                match ctap1::Ctap1Command::process_command(env, &message.payload, ctap_state, now) {
-                    Ok(payload) => MainHid::ctap1_success_message(cid, &payload),
-                    Err(ctap1_status_code) => MainHid::ctap1_error_message(cid, ctap1_status_code),
-                }
+                // No CTAP1 backward compatibility, so this command is invalid.
+                CtapHid::error_message(cid, CtapHidError::InvalidCmd)
             }
             // CTAP 2.1 from 2021-06-15, section 11.2.9.1.2.
             CtapHidCommand::Cbor => {
@@ -143,108 +115,5 @@ impl MainHid {
     /// Updates the timeout for the wink permission.
     pub fn update_wink_timeout(&mut self, now: Instant) {
         self.wink_permission = self.wink_permission.check_expiration(now);
-    }
-
-    #[cfg(feature = "with_ctap1")]
-    fn ctap1_error_message(cid: ChannelID, error_code: ctap1::Ctap1StatusCode) -> Message {
-        let code: u16 = error_code.into();
-        Message {
-            cid,
-            cmd: CtapHidCommand::Msg,
-            payload: code.to_be_bytes().to_vec(),
-        }
-    }
-
-    #[cfg(feature = "with_ctap1")]
-    fn ctap1_success_message(cid: ChannelID, payload: &[u8]) -> Message {
-        let mut response = payload.to_vec();
-        let code: u16 = ctap1::Ctap1StatusCode::SW_SUCCESS.into();
-        response.extend_from_slice(&code.to_be_bytes());
-        Message {
-            cid,
-            cmd: CtapHidCommand::Msg,
-            payload: response,
-        }
-    }
-}
-
-#[cfg(test)]
-mod test {
-    use super::*;
-    use crate::ctap::hid::ChannelID;
-    use crate::env::test::TestEnv;
-
-    fn new_initialized() -> (MainHid, ChannelID) {
-        let (hid, cid) = CtapHid::new_initialized();
-        let wink_permission = TimedPermission::waiting();
-        (
-            MainHid {
-                hid,
-                wink_permission,
-            },
-            cid,
-        )
-    }
-
-    #[test]
-    fn test_process_hid_packet() {
-        let mut env = TestEnv::new();
-        let mut ctap_state = CtapState::new(&mut env, Instant::new(0));
-        let (mut main_hid, cid) = new_initialized();
-
-        let mut ping_packet = [0x00; 64];
-        ping_packet[..4].copy_from_slice(&cid);
-        ping_packet[4..9].copy_from_slice(&[0x81, 0x00, 0x02, 0x99, 0x99]);
-
-        let mut response = main_hid.process_hid_packet(
-            &mut env,
-            &ping_packet,
-            Instant::new(0),
-            &mut ctap_state,
-        );
-        assert_eq!(response.next(), Some(ping_packet));
-        assert_eq!(response.next(), None);
-    }
-
-    #[test]
-    fn test_process_hid_packet_empty() {
-        let mut env = TestEnv::new();
-        let mut ctap_state = CtapState::new(&mut env, Instant::new(0));
-        let (mut main_hid, cid) = new_initialized();
-
-        let mut cancel_packet = [0x00; 64];
-        cancel_packet[..4].copy_from_slice(&cid);
-        cancel_packet[4..7].copy_from_slice(&[0x91, 0x00, 0x00]);
-
-        let mut response = main_hid.process_hid_packet(
-            &mut env,
-            &cancel_packet,
-            Instant::new(0),
-            &mut ctap_state,
-        );
-        assert_eq!(response.next(), None);
-    }
-
-    #[test]
-    fn test_wink() {
-        let mut env = TestEnv::new();
-        let mut ctap_state = CtapState::new(&mut env, Instant::new(0));
-        let (mut main_hid, cid) = new_initialized();
-        assert!(!main_hid.should_wink(Instant::new(0)));
-
-        let mut wink_packet = [0x00; 64];
-        wink_packet[..4].copy_from_slice(&cid);
-        wink_packet[4..7].copy_from_slice(&[0x88, 0x00, 0x00]);
-
-        let mut response = main_hid.process_hid_packet(
-            &mut env,
-            &wink_packet,
-            Instant::new(0),
-            &mut ctap_state,
-        );
-        assert_eq!(response.next(), Some(wink_packet));
-        assert_eq!(response.next(), None);
-        assert!(main_hid.should_wink(Instant::new(0)));
-        assert!(!main_hid.should_wink(Instant::new(1) + MainHid::WINK_TIMEOUT_DURATION));
     }
 }

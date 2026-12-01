@@ -131,32 +131,3 @@ make_partition! {
     /// If the entry is absent, the counter is 0.
     GLOBAL_SIGNATURE_COUNTER = 2047;
 }
-
-#[cfg(test)]
-mod test {
-    use super::*;
-    use crate::api::customization::Customization;
-    use crate::env::test::TestEnv;
-    use crate::env::Env;
-
-    #[test]
-    fn enough_credentials() {
-        let env = TestEnv::new();
-        assert!(
-            env.customization().max_supported_resident_keys()
-                <= CREDENTIALS.end - CREDENTIALS.start
-        );
-    }
-
-    #[test]
-    fn keys_are_disjoint() {
-        // Check that keys are in the range.
-        for keys in ALL_KEYS {
-            assert!(KEY_RANGE.start <= keys.start && keys.end <= KEY_RANGE.end);
-        }
-        // Check that keys are assigned at most once, essentially partitioning the range.
-        for key in KEY_RANGE {
-            assert!(ALL_KEYS.iter().filter(|keys| keys.contains(&key)).count() <= 1);
-        }
-    }
-}

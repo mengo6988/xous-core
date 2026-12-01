@@ -1,0 +1,68 @@
+[package]
+name = "passkey"
+version = "0.1.0"
+edition = "2021"
+description = "FIDO2 (CTAP2) passkey for the Dabao board, cut down from apps-baosec/vault2 (OpenSK)"
+license = "Apache-2.0"
+
+[dependencies]
+log = "0.4.14"
+arrayref = "0.3.6"
+byteorder = { version = "1.4.3", default-features = false }
+subtle = { version = "2.5.0", features = ["core_hint_black_box"] }
+rand_core = "0.6.3"
+ed25519-compact = { version = "1", default-features = false, optional = true }
+passkey-demo-api = { path = "../../libs/passkey-demo-api" }
+
+# opensk, shared with vault2
+ctap-crypto = { path = "../../apps-baosec/vault2/libraries/crypto", package = "ctap-crypto-vault2" }
+cbor = { path = "../../apps-baosec/vault2/libraries/cbor", package = "cbor-vault2" }
+
+# board only: the Xous process around the CTAP core
+xous = { version = "0.9.71", optional = true }
+xous-names = { package = "xous-api-names", version = "0.9.73", optional = true }
+log-server = { package = "xous-api-log", version = "0.1.71", optional = true }
+usb-bao1x = { path = "../../services/usb-bao1x", optional = true }
+xous-usb-hid = { git = "https://github.com/betrusted-io/xous-usb-hid.git", branch = "main", optional = true }
+keystore = { path = "../../services/keystore", optional = true }
+utralib = { version = "0.1.27", optional = true, default-features = false }
+
+[dev-dependencies]
+rand = "0.8.5"
+p256 = { version = "0.11.1", default-features = false, features = ["ecdsa", "std"] }
+
+# Upstream unit tests were removed with the code they covered; the leftover cfg(test) helpers
+# need OpenSK's TestEnv. Tests live in tests/ instead.
+[lib]
+test = false
+doctest = false
+
+[[bin]]
+name = "passkey"
+path = "src/main.rs"
+required-features = ["board-dabao"]
+
+[[test]]
+name = "ctap"
+required-features = ["hosted"]
+
+[features]
+bao1x = ["utralib/bao1x"]
+board-dabao = [
+    "dep:xous",
+    "dep:xous-names",
+    "dep:log-server",
+    "dep:xous-usb-hid",
+    "usb-bao1x/board-dabao",
+    "keystore/board-dabao",
+    "ctap-crypto/board-dabao",
+]
+# Host tests: the CTAP core with an in-memory app-key store. `cargo test -p passkey --features hosted`
+hosted = []
+
+xous = [] # marks xous-specific code segments deep inside the CTAP crate (kept from vault2)
+ed25519 = ["ed25519-compact"]
+debug_ctap = []
+fuzz = []
+autotest = []
+default = ["ed25519", "xous"]

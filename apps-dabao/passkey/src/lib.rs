@@ -18,16 +18,12 @@
 #[macro_use]
 extern crate arrayref;
 
-use crate::ctap::hid::HidPacket;
+use crate::ctap::hid::{HidPacket, HidPacketIterator};
 use crate::ctap::main_hid::MainHid;
-#[cfg(feature = "vendor_hid")]
-use crate::ctap::vendor_hid::VendorHid;
 use crate::ctap::CtapState;
 pub use crate::ctap::Transport;
 use crate::env::Env;
 use std::time::{Instant, Duration};
-#[cfg(feature="xous")]
-use ctap::main_hid::HidIterType;
 
 // Those macros should eventually be split into trace, debug, info, warn, and error macros when
 // adding either the defmt or log feature and crate dependency.
@@ -43,6 +39,7 @@ pub mod api;
 // TODO(kaczmarczyck): Refactor this so that ctap module isn't public.
 pub mod ctap;
 pub mod env;
+pub mod store;
 
 pub const KEEPALIVE_DELAY_MS: u64 = 100;
 pub const KEEPALIVE_DELAY: Duration = Duration::from_millis(KEEPALIVE_DELAY_MS);
@@ -52,26 +49,16 @@ pub struct Ctap<E: Env> {
     env: E,
     state: CtapState,
     hid: MainHid,
-    #[cfg(feature = "vendor_hid")]
-    vendor_hid: VendorHid,
 }
 
 impl<E: Env> Ctap<E> {
     /// Instantiates a CTAP implementation given its environment.
     // This should only take the environment, but it temporarily takes the boot time until the
     // clock is part of the environment.
-    pub fn new(mut env: E, now: Instant) -> Self {
-        let state = CtapState::new(&mut env, now);
+    pub fn new(mut env: E, now: Instant) -> Result<Self, ctap::status_code::Ctap2StatusCode> {
+        let state = CtapState::new(&mut env, now)?;
         let hid = MainHid::new();
-        #[cfg(feature = "vendor_hid")]
-        let vendor_hid = VendorHid::new();
-        Ctap {
-            env,
-            state,
-            hid,
-            #[cfg(feature = "vendor_hid")]
-            vendor_hid,
-        }
+        Ok(Ctap { env, state, hid })
     }
 
     pub fn state(&mut self) -> &mut CtapState {
@@ -91,15 +78,10 @@ impl<E: Env> Ctap<E> {
         packet: &HidPacket,
         transport: Transport,
         now: Instant,
-    ) -> HidIterType {
+    ) -> HidPacketIterator {
         match transport {
             Transport::MainHid => {
                 self.hid
-                    .process_hid_packet(&mut self.env, packet, now, &mut self.state)
-            }
-            #[cfg(feature = "vendor_hid")]
-            Transport::VendorHid => {
-                self.vendor_hid
                     .process_hid_packet(&mut self.env, packet, now, &mut self.state)
             }
         }
@@ -110,8 +92,3 @@ impl<E: Env> Ctap<E> {
         self.hid.update_wink_timeout(now);
     }
 }
-
-#[cfg(feature="xous")]
-pub mod vault_api;
-#[cfg(feature="xous")]
-pub use vault_api::*;

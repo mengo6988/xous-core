@@ -13,31 +13,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::api::app_keys::AppKeys;
 use crate::api::attestation_store::AttestationStore;
 use crate::api::connection::HidConnection;
 use crate::api::customization::Customization;
-use crate::api::firmware_protection::FirmwareProtection;
 use crate::api::key_store::KeyStore;
-use crate::api::upgrade_storage::UpgradeStorage;
 use crate::api::user_presence::UserPresence;
-use persistent_store::{Storage, Store};
+use crate::store::Store;
 use ctap_crypto::rng256::Rng256;
 
-#[cfg(feature = "std")]
-pub mod test;
-#[cfg(feature="xous")]
+#[cfg(any(test, feature = "hosted"))]
+pub mod hosted;
+#[cfg(feature = "board-dabao")]
 pub mod xous;
-#[cfg(not(feature="xous"))]
-pub mod tock;
 
 /// Describes what CTAP needs to function.
 pub trait Env {
     type Rng: Rng256;
     type UserPresence: UserPresence;
-    type Storage: Storage;
+    type AppKeys: AppKeys;
     type KeyStore: KeyStore;
-    type UpgradeStorage: UpgradeStorage;
-    type FirmwareProtection: FirmwareProtection;
     type Write: core::fmt::Write;
     type Customization: Customization;
     type HidConnection: HidConnection;
@@ -45,17 +40,12 @@ pub trait Env {
 
     fn rng(&mut self) -> &mut Self::Rng;
     fn user_presence(&mut self) -> &mut Self::UserPresence;
-    fn store(&mut self) -> &mut Store<Self::Storage>;
+    /// Volatile CTAP state (PIN etc.), lost on reboot.
+    fn store(&mut self) -> &mut Store;
+    /// Persistent secrets: master keys and the CredRandom seed.
+    fn app_keys(&mut self) -> &mut Self::AppKeys;
     fn key_store(&mut self) -> &mut Self::KeyStore;
     fn attestation_store(&mut self) -> &mut Self::AttestationStore;
-
-    /// Returns the upgrade storage instance.
-    ///
-    /// Upgrade storage is optional, so implementations may return `None`. However, implementations
-    /// should either always return `None` or always return `Some`.
-    fn upgrade_storage(&mut self) -> Option<&mut Self::UpgradeStorage>;
-
-    fn firmware_protection(&mut self) -> &mut Self::FirmwareProtection;
 
     /// Creates a write instance for debugging.
     ///
@@ -69,8 +59,4 @@ pub trait Env {
 
     /// I/O connection for sending packets implementing CTAP HID protocol.
     fn main_hid_connection(&mut self) -> &mut Self::HidConnection;
-
-    /// I/O connection for sending packets implementing vendor extensions to CTAP HID protocol.
-    #[cfg(feature = "vendor_hid")]
-    fn vendor_hid_connection(&mut self) -> &mut Self::HidConnection;
 }

@@ -13,16 +13,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::vec::Vec;
 use ctap_crypto::ecdsa::SecKey;
-use persistent_store::StoreError;
 use ctap_crypto::rng256::Rng256;
 
+use crate::api::app_keys::{self, AppKeys, APPKEY_MASTER_KEYS};
 use crate::env::Env;
 
 /// Provides storage for secret keys.
 ///
-/// Implementations may use the environment store: [`STORAGE_KEY`] is reserved for this usage.
+/// The default implementation keeps the master keys in app-key slots `APPKEY_MASTER_KEYS`.
 pub trait KeyStore {
     /// Returns the AES key for key handles encryption.
     fn key_handle_encryption(&mut self) -> Result<[u8; 32], Error>;
@@ -47,9 +46,6 @@ pub trait KeyStore {
 /// They are deliberately indistinguishable to avoid leaking information.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Error;
-
-/// Key of the environment store reserved for the key store.
-pub const STORAGE_KEY: usize = 2046;
 
 /// Implements a default key store using the environment rng and store.
 pub trait Helper: Env {}
@@ -77,7 +73,12 @@ impl<T: Helper> KeyStore for T {
     }
 
     fn reset(&mut self) -> Result<(), Error> {
-        Ok(self.store().remove(STORAGE_KEY)?)
+        // Overwrite with fresh keys rather than blanking, so there is no window with empty slots.
+        for index in APPKEY_MASTER_KEYS {
+            let fresh = self.rng().gen_uniform_u8x32();
+            self.app_keys().write(index, &fresh)?;
+        }
+        Ok(())
     }
 }
 
@@ -91,60 +92,18 @@ struct MasterKeys {
 }
 
 fn get_master_keys(env: &mut impl Env) -> Result<MasterKeys, Error> {
-    let master_keys = match env.store().find(STORAGE_KEY)? {
-        Some(x) => x,
-        None => {
-            let master_encryption_key = env.rng().gen_uniform_u8x32();
-            let master_authentication_key = env.rng().gen_uniform_u8x32();
-            let mut master_keys = Vec::with_capacity(64);
-            master_keys.extend_from_slice(&master_encryption_key);
-            master_keys.extend_from_slice(&master_authentication_key);
-            env.store().insert(STORAGE_KEY, &master_keys)?;
-            master_keys
-        }
-    };
-    if master_keys.len() != 64 {
-        return Err(Error);
-    }
-    Ok(MasterKeys {
-        encryption: *array_ref![master_keys, 0, 32],
-        authentication: *array_ref![master_keys, 32, 32],
-    })
+    let encryption = read_or_create(env, APPKEY_MASTER_KEYS[0])?;
+    let authentication = read_or_create(env, APPKEY_MASTER_KEYS[1])?;
+    Ok(MasterKeys { encryption, authentication })
 }
 
-impl From<StoreError> for Error {
-    fn from(_: StoreError) -> Self {
+fn read_or_create(env: &mut impl Env, index: usize) -> Result<[u8; 32], Error> {
+    let fresh = env.rng().gen_uniform_u8x32();
+    Ok(app_keys::read_or_create(env.app_keys(), index, || fresh)?)
+}
+
+impl From<app_keys::Error> for Error {
+    fn from(_: app_keys::Error) -> Self {
         Error
-    }
-}
-
-#[cfg(test)]
-mod test {
-    use super::*;
-
-    #[test]
-    fn test_key_store() {
-        let mut env = crate::env::test::TestEnv::new();
-        let key_store = env.key_store();
-
-        // Master keys are well-defined and stable.
-        let encryption_key = key_store.key_handle_encryption().unwrap();
-        let authentication_key = key_store.key_handle_authentication().unwrap();
-        assert_eq!(key_store.key_handle_encryption(), Ok(encryption_key));
-        assert_eq!(
-            key_store.key_handle_authentication(),
-            Ok(authentication_key)
-        );
-
-        // ECDSA seeds are well-defined and stable.
-        let ecdsa_seed = key_store.generate_ecdsa_seed().unwrap();
-        let ecdsa_key = key_store.derive_ecdsa(&ecdsa_seed).unwrap();
-        assert_eq!(key_store.derive_ecdsa(&ecdsa_seed), Ok(ecdsa_key));
-
-        // Master keys change after reset. We don't require this for ECDSA seeds because it's not
-        // the case, but it might be better.
-        key_store.reset().unwrap();
-        assert!(key_store.key_handle_encryption().unwrap() != encryption_key);
-        assert!(key_store.key_handle_authentication().unwrap() != authentication_key);
     }
 }

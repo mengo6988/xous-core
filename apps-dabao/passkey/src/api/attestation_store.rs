@@ -1,5 +1,5 @@
 use std::vec::Vec;
-use persistent_store::{StoreError, StoreUpdate};
+use crate::store::{StoreError, StoreUpdate};
 
 use crate::env::Env;
 
@@ -89,12 +89,6 @@ const CERTIFICATE_STORAGE_KEY: usize = STORAGE_KEYS[1];
 
 impl From<StoreError> for Error {
     fn from(error: StoreError) -> Self {
-        match error {
-            StoreError::InvalidArgument
-            | StoreError::NoCapacity
-            | StoreError::NoLifetime
-            | StoreError::InvalidStorage => Error::Internal,
-            StoreError::StorageError => Error::Storage,
-        }
+        match error {}
     }
 }

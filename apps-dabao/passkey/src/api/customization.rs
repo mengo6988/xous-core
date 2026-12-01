@@ -438,13 +438,3 @@ pub fn is_valid(customization: &impl Customization) -> bool {
 
     true
 }
-
-#[cfg(test)]
-mod test {
-    use super::*;
-
-    #[test]
-    fn test_invariants() {
-        assert!(is_valid(&DEFAULT_CUSTOMIZATION));
-    }
-}
